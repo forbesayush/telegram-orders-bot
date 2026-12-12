@@ -6,12 +6,14 @@ pagination, inline copying, allowlist gating, and auto-alert polling.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
 import re
 import sys
 
+import httpx
 from aiohttp import web
 from telegram import Update
 from telegram.constants import ParseMode
@@ -317,6 +319,24 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     logger.error("Exception while handling an update: %s", context.error, exc_info=context.error)
 
 
+async def _keep_alive_ping(url: str, interval: int = 480) -> None:
+    """Periodically ping the public health endpoint to prevent free-tier sleep."""
+    health_url = f"{url.rstrip('/')}/healthz"
+    logger.info("Keep-alive pinger scheduled for %s every %ds", health_url, interval)
+    try:
+        await asyncio.sleep(60)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            while True:
+                try:
+                    resp = await client.get(health_url)
+                    logger.debug("Keep-alive ping %s -> %d", health_url, resp.status_code)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Keep-alive ping failed: %s", exc)
+                await asyncio.sleep(interval)
+    except asyncio.CancelledError:
+        return
+
+
 def build_web_service(app: Application, public_url: str) -> web.Application:
     """Serve uptime checks and accept Telegram deliveries on the hosting port."""
     service = web.Application()
@@ -337,19 +357,26 @@ def build_web_service(app: Application, public_url: str) -> web.Application:
         return web.Response(text="OK")
 
     async def lifecycle(service: web.Application):
+        keepalive_task: asyncio.Task[None] | None = None
         async with app:
             await app.start()
             try:
                 if public_url:
+                    webhook_url = f"{public_url.rstrip('/')}/telegram"
                     await app.bot.set_webhook(
-                        url=f"{public_url.rstrip('/')}/telegram",
+                        url=webhook_url,
                         secret_token=secret,
                         drop_pending_updates=False,
                     )
+                    logger.info("Registered Telegram webhook at %s", webhook_url)
+                    keepalive_task = asyncio.create_task(_keep_alive_ping(public_url))
                 else:
                     await app.updater.start_polling(drop_pending_updates=False)
                 yield
             finally:
+                if keepalive_task is not None:
+                    keepalive_task.cancel()
+                    await asyncio.gather(keepalive_task, return_exceptions=True)
                 if app.updater and app.updater.running:
                     await app.updater.stop()
                 await app.stop()
@@ -415,7 +442,10 @@ def main() -> None:
     app = create_application(config)
     port = os.getenv("PORT")
     if port:
-        service = build_web_service(app, os.getenv("RENDER_EXTERNAL_URL", ""))
+        public_url = os.getenv("RENDER_EXTERNAL_URL", "").strip() or os.getenv("PUBLIC_URL", "").strip()
+        if not public_url and os.getenv("RENDER_EXTERNAL_HOSTNAME"):
+            public_url = f"https://{os.environ['RENDER_EXTERNAL_HOSTNAME'].strip()}"
+        service = build_web_service(app, public_url)
         web.run_app(service, host="0.0.0.0", port=int(port))
     else:
         app.run_polling(drop_pending_updates=False)
